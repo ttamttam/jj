@@ -113,6 +113,11 @@ Changes that have not been released yet are described in the
 * New `revsets.workspace-add` config to set the default parents of the new
   working-copy commit created by `jj workspace add`.
 
+* `jj file list --ignored` lists paths ignored by `.gitignore` in the working
+  copy. Paths are listed and deleted exactly as shown, so the command can be
+  used as a dry run before `jj file list --ignored --delete`. Fully ignored
+  directories are listed as a single entry and deleted recursively.
+
 ### Fixed bugs
 
 * In colocated workspaces, `--ignore-working-copy` and `--at-op` now prevent

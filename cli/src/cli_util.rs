@@ -788,12 +788,15 @@ impl CommandHelper {
                     let SnapshotStats {
                         mut untracked_paths,
                         mut invalid_utf8_paths,
+                        mut ignored_paths,
                     } = stale_stats;
                     untracked_paths.extend(fresh_stats.untracked_paths);
                     invalid_utf8_paths.extend(fresh_stats.invalid_utf8_paths);
+                    ignored_paths.extend(fresh_stats.ignored_paths);
                     SnapshotStats {
                         untracked_paths,
                         invalid_utf8_paths,
+                        ignored_paths,
                     }
                 };
                 Ok((workspace_command, merged_stats))
@@ -3704,6 +3707,61 @@ pub fn print_snapshot_stats(
     Ok(())
 }
 
+/// Visits paths (e.g. untracked or ignored paths) and calls `on_path` for each
+/// path that should be printed, collapsing consecutive paths under a directory
+/// that is not part of the (tracked) tree into a single directory entry.
+pub(crate) async fn visit_collapsed_untracked_files(
+    untracked_paths: impl IntoIterator<Item = impl AsRef<RepoPath>>,
+    tree: MergedTree,
+    mut on_path: impl FnMut(&RepoPath, bool) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
+    // Directories known to exist in the tree, starting from the top. Each
+    // directory is the parent of the next one.
+    let mut existing_dirs: Vec<RepoPathBuf> = vec![];
+
+    let mut skip_prefixed_by_dir: Option<RepoPathBuf> = None;
+    'untracked: for path in untracked_paths {
+        let path = path.as_ref();
+        if skip_prefixed_by_dir
+            .as_ref()
+            .is_some_and(|p| path.starts_with(p))
+        {
+            continue;
+        } else {
+            skip_prefixed_by_dir = None;
+        }
+
+        let parent = path
+            .parent()
+            .expect("untracked path should not be the root");
+        while existing_dirs
+            .last()
+            .is_some_and(|dir| !parent.starts_with(dir))
+        {
+            existing_dirs.pop();
+        }
+        let unknown_dirs = parent
+            .ancestors()
+            .collect_vec()
+            .into_iter()
+            .rev()
+            .skip(1 + existing_dirs.len());
+        for dir in unknown_dirs {
+            if tree.has_dir(dir).await? {
+                existing_dirs.push(dir.to_owned());
+            } else {
+                on_path(dir, true)?;
+                skip_prefixed_by_dir = Some(dir.to_owned());
+                continue 'untracked;
+            }
+        }
+
+        on_path(path, false)?;
+    }
+
+    Ok(())
+}
+
 /// Prints a hint about how to handle large files that were refused during
 /// snapshot.
 ///
@@ -4929,5 +4987,78 @@ mod tests {
         );
         assert_eq!(parse("1", &candidates), Ok(0));
         assert_eq!(parse("2", &candidates), Ok(1));
+    }
+}
+
+#[cfg(test)]
+mod visit_collapsed_tests {
+    use testutils::TestRepo;
+    use testutils::TestTreeBuilder;
+    use testutils::repo_path;
+
+    use super::*;
+
+    fn collect_collapsed_untracked_files_string(
+        untracked_paths: &[&RepoPath],
+        tree: MergedTree,
+    ) -> String {
+        let mut result = String::new();
+        visit_collapsed_untracked_files(untracked_paths, tree, |path, is_dir| {
+            result.push_str("? ");
+            if is_dir {
+                result.push_str(&path.to_internal_dir_string());
+            } else {
+                result.push_str(path.as_internal_file_string());
+            }
+            result.push('\n');
+            Ok(())
+        })
+        .block_on()
+        .unwrap();
+        result
+    }
+
+    #[test]
+    fn test_collapsed_untracked_files() {
+        let repo = TestRepo::init();
+
+        let tracked = {
+            let mut builder = TestTreeBuilder::new(repo.repo.store().clone());
+
+            builder.file(repo_path("top_level_file"), "");
+            // ? "untracked_top_level_file"
+            // ? "dir"
+            // ? "dir2/c"
+            builder.file(repo_path("dir2/d"), "");
+            // ? "dir3/partially_tracked/e"
+            builder.file(repo_path("dir3/partially_tracked/f"), "");
+            // ? "dir3/fully_untracked/"
+            builder.file(repo_path("dir3/j"), "");
+            // ? "dir3/k"
+
+            builder.write_merged_tree()
+        };
+        let untracked = &[
+            repo_path("untracked_top_level_file"),
+            repo_path("dir/a"),
+            repo_path("dir/b"),
+            repo_path("dir2/c"),
+            repo_path("dir3/partially_tracked/e"),
+            repo_path("dir3/fully_untracked/g"),
+            repo_path("dir3/fully_untracked/h"),
+            repo_path("dir3/k"),
+        ];
+
+        insta::assert_snapshot!(
+            collect_collapsed_untracked_files_string(untracked, tracked),
+            @"
+        ? untracked_top_level_file
+        ? dir/
+        ? dir2/c
+        ? dir3/partially_tracked/e
+        ? dir3/fully_untracked/
+        ? dir3/k
+        "
+        );
     }
 }

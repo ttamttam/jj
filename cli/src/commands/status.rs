@@ -35,6 +35,7 @@ use crate::cli_util::CommandHelper;
 use crate::cli_util::print_conflicted_paths;
 use crate::cli_util::print_snapshot_stats;
 use crate::cli_util::print_unmatched_explicit_paths;
+use crate::cli_util::visit_collapsed_untracked_files;
 use crate::command_error::CommandError;
 use crate::diff_util::DiffFormat;
 use crate::diff_util::get_copy_records;
@@ -287,58 +288,6 @@ async fn collect_working_copy_status(
         tree,
         untracked_paths,
     })
-}
-
-async fn visit_collapsed_untracked_files(
-    untracked_paths: impl IntoIterator<Item = impl AsRef<RepoPath>>,
-    tree: MergedTree,
-    mut on_path: impl FnMut(&RepoPath, bool) -> Result<(), CommandError>,
-) -> Result<(), CommandError> {
-    // Directories known to exist in the tree, starting from the top. Each
-    // directory is the parent of the next one.
-    let mut existing_dirs: Vec<RepoPathBuf> = vec![];
-
-    let mut skip_prefixed_by_dir: Option<RepoPathBuf> = None;
-    'untracked: for path in untracked_paths {
-        let path = path.as_ref();
-        if skip_prefixed_by_dir
-            .as_ref()
-            .is_some_and(|p| path.starts_with(p))
-        {
-            continue;
-        } else {
-            skip_prefixed_by_dir = None;
-        }
-
-        let parent = path
-            .parent()
-            .expect("untracked path should not be the root");
-        while existing_dirs
-            .last()
-            .is_some_and(|dir| !parent.starts_with(dir))
-        {
-            existing_dirs.pop();
-        }
-        let unknown_dirs = parent
-            .ancestors()
-            .collect_vec()
-            .into_iter()
-            .rev()
-            .skip(1 + existing_dirs.len());
-        for dir in unknown_dirs {
-            if tree.has_dir(dir).await? {
-                existing_dirs.push(dir.to_owned());
-            } else {
-                on_path(dir, true)?;
-                skip_prefixed_by_dir = Some(dir.to_owned());
-                continue 'untracked;
-            }
-        }
-
-        on_path(path, false)?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
